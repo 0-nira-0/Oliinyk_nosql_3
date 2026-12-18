@@ -1,0 +1,17 @@
+== Запит 5 на SQL (SQLite 3.53.1) ==
+                                                movie  score  supporters
+                           Little Mermaid, The (1989)  3.191          18
+Star Wars: Episode V - The Empire Strikes Back (1980)  2.689          16
+                                Lion King, The (1994)  2.657          16
+                     Shawshank Redemption, The (1994)  2.306          14
+                                          Babe (1995)  2.292          14
+    Star Wars: Episode VI - Return of the Jedi (1983)  2.199          13
+                              Jungle Book, The (1967)  1.996          11
+                            Lady and the Tramp (1955)  1.962          11
+                     Silence of the Lambs, The (1991)  1.870          11
+                                     Peter Pan (1953)  1.868          11
+рядків: 10, час: 0.08 с
+
+== Запит 6: розмір проміжних результатів self-join ratings x ratings ==
+крок 1 (сусіди користувача 1 через спільні фільми): рядків join = 60199, різних користувачів = 5900
+крок 2 (наступний self-join від цього фронту без дедуплікації): рядків join = 812745317

@@ -1,0 +1,421 @@
+=== [1/18] ============================================================
+// =====================================================================
+// Частина 4. Виявлення супервузлів
+// COUNT { (n)--() } у Neo4j 5 читає ступінь вузла зі сховища, не обходячи ребра
+// (size((n)--()) з лекції в Neo4j 5 вже не підтримується).
+// =====================================================================
+
+// Крок 1. Вузли з аномально великою кількістю ребер (топ-20 по всьому графу)
+MATCH (n)
+WITH n, COUNT { (n)--() } AS degree
+WHERE degree > 1000
+RETURN labels(n)[0] AS label,
+       coalesce(n.title, n.name, 'User ' + toString(n.userId)) AS node,
+       degree
+ORDER BY degree DESC
+LIMIT 20;
+
++-------+-------------------------------------------------------+--------+
+| label | node                                                  | degree |
++-------+-------------------------------------------------------+--------+
+| Movie | American Beauty (1999)                                | 3430   |
+| Movie | Star Wars: Episode V - The Empire Strikes Back (1980) | 2995   |
+| Movie | Star Wars: Episode IV - A New Hope (1977)             | 2995   |
+| Movie | Star Wars: Episode VI - Return of the Jedi (1983)     | 2888   |
+| Movie | Jurassic Park (1993)                                  | 2675   |
+| Movie | Saving Private Ryan (1998)                            | 2656   |
+| Movie | Terminator 2: Judgment Day (1991)                     | 2652   |
+| Movie | Matrix, The (1999)                                    | 2593   |
+| Movie | Back to the Future (1985)                             | 2585   |
+| Movie | Silence of the Lambs, The (1991)                      | 2580   |
+| Movie | Men in Black (1997)                                   | 2542   |
+| Movie | Raiders of the Lost Ark (1981)                        | 2516   |
+| Movie | Fargo (1996)                                          | 2516   |
+| Movie | Sixth Sense, The (1999)                               | 2460   |
+| Movie | Braveheart (1995)                                     | 2446   |
+| Movie | Shakespeare in Love (1998)                            | 2371   |
+| Movie | Princess Bride, The (1987)                            | 2322   |
+| User  | User 4169                                             | 2314   |
+| Movie | Schindler's List (1993)                               | 2306   |
+| Movie | L.A. Confidential (1997)                              | 2292   |
++-------+-------------------------------------------------------+--------+
+рядків: 20
+час: 64 ms
+
+=== [2/18] ============================================================
+// Крок 2. Розподіл ступенів окремо для кожного лейбла
+MATCH (n)
+WITH labels(n)[0] AS label, COUNT { (n)--() } AS degree
+RETURN label,
+       count(*) AS nodes,
+       min(degree) AS minDegree,
+       percentileDisc(degree, 0.5) AS medianDegree,
+       round(avg(degree), 1) AS avgDegree,
+       percentileDisc(degree, 0.99) AS p99Degree,
+       max(degree) AS maxDegree
+ORDER BY maxDegree DESC;
+
++-------+-------+-----------+--------------+-----------+-----------+-----------+
+| label | nodes | minDegree | medianDegree | avgDegree | p99Degree | maxDegree |
++-------+-------+-----------+--------------+-----------+-----------+-----------+
+| Movie | 3883  | 1         | 111          | 259.2     | 1785      | 3430      |
+| User  | 6040  | 20        | 96           | 165.6     | 909       | 2314      |
+| Genre | 18    | 44        | 211          | 356       | 1603      | 1603      |
++-------+-------+-----------+--------------+-----------+-----------+-----------+
+рядків: 3
+час: 83 ms
+
+=== [3/18] ============================================================
+// Крок 3a. Топ-10 користувачів за кількістю оцінок
+MATCH (u:User)
+RETURN u.userId AS userId, u.gender AS gender, u.age AS ageGroup,
+       COUNT { (u)-[:RATED]->() } AS ratings
+ORDER BY ratings DESC, userId
+LIMIT 10;
+
++--------+--------+----------+---------+
+| userId | gender | ageGroup | ratings |
++--------+--------+----------+---------+
+| 4169   | M      | 50       | 2314    |
+| 1680   | M      | 25       | 1850    |
+| 4277   | M      | 35       | 1743    |
+| 1941   | M      | 35       | 1595    |
+| 1181   | M      | 35       | 1521    |
+| 889    | M      | 45       | 1518    |
+| 3618   | M      | 56       | 1344    |
+| 2063   | M      | 25       | 1323    |
+| 1150   | F      | 25       | 1302    |
+| 1015   | M      | 35       | 1286    |
++--------+--------+----------+---------+
+рядків: 10
+час: 71 ms
+
+=== [4/18] ============================================================
+// Крок 3b. Топ-10 фільмів за кількістю оцінок
+MATCH (m:Movie)
+RETURN m.title AS movie, COUNT { (m)<-[:RATED]-() } AS ratings
+ORDER BY ratings DESC, movie
+LIMIT 10;
+
++-------------------------------------------------------+---------+
+| movie                                                 | ratings |
++-------------------------------------------------------+---------+
+| American Beauty (1999)                                | 3428    |
+| Star Wars: Episode IV - A New Hope (1977)             | 2991    |
+| Star Wars: Episode V - The Empire Strikes Back (1980) | 2990    |
+| Star Wars: Episode VI - Return of the Jedi (1983)     | 2883    |
+| Jurassic Park (1993)                                  | 2672    |
+| Saving Private Ryan (1998)                            | 2653    |
+| Terminator 2: Judgment Day (1991)                     | 2649    |
+| Matrix, The (1999)                                    | 2590    |
+| Back to the Future (1985)                             | 2583    |
+| Silence of the Lambs, The (1991)                      | 2578    |
++-------------------------------------------------------+---------+
+рядків: 10
+час: 34 ms
+
+=== [5/18] ============================================================
+// Крок 3c. Усі жанри: пряма кількість ребер HAS_GENRE, частка від усіх фільмів
+// і скільки ребер RATED стоїть за жанром (що реально обійде запит «жанр -> фільми -> оцінки»)
+MATCH (m:Movie)
+WITH count(m) AS totalMovies
+MATCH (g:Genre)<-[:HAS_GENRE]-(m:Movie)
+WITH g, totalMovies, count(m) AS movies, sum(COUNT { (m)<-[:RATED]-() }) AS ratingsBehind
+RETURN g.name AS genre, movies AS hasGenreEdges,
+       round(100.0 * movies / totalMovies, 1) AS pctOfAllMovies,
+       ratingsBehind
+ORDER BY movies DESC;
+
++-------------+---------------+----------------+---------------+
+| genre       | hasGenreEdges | pctOfAllMovies | ratingsBehind |
++-------------+---------------+----------------+---------------+
+| Drama       | 1603          | 41.3           | 354529        |
+| Comedy      | 1200          | 30.9           | 356580        |
+| Action      | 503           | 13             | 257457        |
+| Thriller    | 492           | 12.7           | 189680        |
+| Romance     | 471           | 12.1           | 147523        |
+| Horror      | 343           | 8.8            | 76386         |
+| Adventure   | 283           | 7.3            | 133953        |
+| Sci-Fi      | 276           | 7.1            | 157294        |
+| Children's  | 251           | 6.5            | 72186         |
+| Crime       | 211           | 5.4            | 79541         |
+| War         | 143           | 3.7            | 68527         |
+| Documentary | 127           | 3.3            | 7910          |
+| Musical     | 114           | 2.9            | 41533         |
+| Mystery     | 106           | 2.7            | 40178         |
+| Animation   | 105           | 2.7            | 43293         |
+| Fantasy     | 68            | 1.8            | 36301         |
+| Western     | 68            | 1.8            | 20683         |
+| Film-Noir   | 44            | 1.1            | 18261         |
++-------------+---------------+----------------+---------------+
+рядків: 18
+час: 122 ms
+
+=== [6/18] ============================================================
+// Крок 4. Скільки вузлів кожного лейбла мають ступінь у 10+ разів вищий за медіану свого лейбла
+MATCH (n)
+WITH labels(n)[0] AS label, COUNT { (n)--() } AS degree
+WITH label, collect(degree) AS degrees, percentileDisc(degree, 0.5) AS median
+UNWIND degrees AS d
+WITH label, median, d
+WHERE d >= 10 * median
+RETURN label, median, count(*) AS nodesAbove10xMedian, min(d) AS fromDegree, max(d) AS toDegree
+ORDER BY label;
+
++-------+--------+---------------------+------------+----------+
+| label | median | nodesAbove10xMedian | fromDegree | toDegree |
++-------+--------+---------------------+------------+----------+
+| Movie | 111    | 165                 | 1114       | 3430     |
+| User  | 96     | 48                  | 962        | 2314     |
++-------+--------+---------------------+------------+----------+
+рядків: 2
+час: 231 ms
+
+=== [7/18] ============================================================
+// Крок 5a. Той самий індекс, різні вузли: популярний фільм (3428 оцінок)
+PROFILE
+MATCH (m:Movie {movieId: 2858})<-[r:RATED]-(u:User)
+WHERE r.rating = 5 AND u.gender = 'F'
+RETURN m.title AS movie, count(u) AS femaleFiveStars;
+
++------------------------+-----------------+
+| movie                  | femaleFiveStars |
++------------------------+-----------------+
+| American Beauty (1999) | 529             |
++------------------------+-----------------+
+рядків: 1
+PROFILE: total dbHits = 8920
+  ProduceResults@neo4j  rows=1  dbHits=0
+    EagerAggregation@neo4j  rows=1  dbHits=529
+      Filter@neo4j  rows=529  dbHits=4958
+        Expand(All)@neo4j  rows=3428  dbHits=3431
+          NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+час: 96 ms
+
+=== [8/18] ============================================================
+// Крок 5b. Той самий запит для фільму з невеликою кількістю оцінок
+PROFILE
+MATCH (m:Movie {movieId: 3849})<-[r:RATED]-(u:User)
+WHERE r.rating = 5 AND u.gender = 'F'
+RETURN m.title AS movie, count(u) AS femaleFiveStars;
+
++------------------------------+-----------------+
+| movie                        | femaleFiveStars |
++------------------------------+-----------------+
+| Spiral Staircase, The (1946) | 4               |
++------------------------------+-----------------+
+рядків: 1
+PROFILE: total dbHits = 111
+  ProduceResults@neo4j  rows=1  dbHits=0
+    EagerAggregation@neo4j  rows=1  dbHits=4
+      Filter@neo4j  rows=4  dbHits=60
+        Expand(All)@neo4j  rows=43  dbHits=45
+          NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+час: 20 ms
+
+=== [9/18] ============================================================
+// Крок 5c. Через жанровий вузол: Drama (найбільший жанр)
+PROFILE
+MATCH (g:Genre {name: 'Drama'})<-[:HAS_GENRE]-(m:Movie)<-[r:RATED]-(:User)
+RETURN g.name AS genre, round(toFloat(sum(r.rating)) / count(r), 3) AS avgRating, count(r) AS ratings;
+
++-------+-----------+---------+
+| genre | avgRating | ratings |
++-------+-----------+---------+
+| Drama | 3.766     | 354529  |
++-------+-----------+---------+
+рядків: 1
+PROFILE: total dbHits = 1071200
+  ProduceResults@neo4j  rows=1  dbHits=0
+    Projection@neo4j  rows=1  dbHits=0
+      OrderedAggregation@neo4j  rows=1  dbHits=354529
+        Filter@neo4j  rows=354529  dbHits=354529
+          Expand(All)@neo4j  rows=354529  dbHits=358932
+            Filter@neo4j  rows=1603  dbHits=1603
+              Expand(All)@neo4j  rows=1603  dbHits=1605
+                NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+час: 339 ms
+
+=== [10/18] ============================================================
+// Крок 5d. Те саме для Film-Noir (найменший жанр)
+PROFILE
+MATCH (g:Genre {name: 'Film-Noir'})<-[:HAS_GENRE]-(m:Movie)<-[r:RATED]-(:User)
+RETURN g.name AS genre, round(toFloat(sum(r.rating)) / count(r), 3) AS avgRating, count(r) AS ratings;
+
++-----------+-----------+---------+
+| genre     | avgRating | ratings |
++-----------+-----------+---------+
+| Film-Noir | 4.075     | 18261   |
++-----------+-----------+---------+
+рядків: 1
+PROFILE: total dbHits = 55002
+  ProduceResults@neo4j  rows=1  dbHits=0
+    Projection@neo4j  rows=1  dbHits=0
+      OrderedAggregation@neo4j  rows=1  dbHits=18261
+        Filter@neo4j  rows=18261  dbHits=18261
+          Expand(All)@neo4j  rows=18261  dbHits=18389
+            Filter@neo4j  rows=44  dbHits=44
+              Expand(All)@neo4j  rows=44  dbHits=45
+                NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+час: 24 ms
+
+=== [11/18] ============================================================
+// =====================================================================
+// Стратегія 3 з лекції: денормалізація агрегатів у вузлах Movie та Genre.
+// Пишу батчами через apoc.periodic.iterate, потім порівнюю PROFILE.
+// =====================================================================
+
+// Крок 6a. Агрегати оцінок на кожному фільмі
+CALL apoc.periodic.iterate(
+  "MATCH (m:Movie) RETURN m",
+  "OPTIONAL MATCH (m)<-[r:RATED]-()
+   WITH m, count(r) AS n, sum(r.rating) AS s
+   SET m.ratingCount = n, m.ratingSum = s",
+  {batchSize: 500, parallel: false}
+)
+YIELD batches, total, failedOperations
+RETURN batches, total, failedOperations;
+
++---------+-------+------------------+
+| batches | total | failedOperations |
++---------+-------+------------------+
+| 8       | 3883  | 0                |
++---------+-------+------------------+
+рядків: 1
+час: 638 ms
+
+=== [12/18] ============================================================
+// Крок 6b. Агрегати на кожному жанрі (з уже порахованих полів фільмів)
+MATCH (g:Genre)<-[:HAS_GENRE]-(m:Movie)
+WITH g, count(m) AS movies, sum(m.ratingCount) AS n, sum(m.ratingSum) AS s
+SET g.movieCount = movies, g.ratingCount = n, g.ratingSum = s
+RETURN count(g) AS genresUpdated;
+
++---------------+
+| genresUpdated |
++---------------+
+| 18            |
++---------------+
+рядків: 1
+зміни: properties_set=54
+час: 51 ms
+
+=== [13/18] ============================================================
+// Крок 6c. Drama через денормалізовані поля: читаємо 1 вузол замість 354 529 ребер
+PROFILE
+MATCH (g:Genre {name: 'Drama'})
+RETURN g.name AS genre, round(toFloat(g.ratingSum) / g.ratingCount, 3) AS avgRating, g.ratingCount AS ratings;
+
++-------+-----------+---------+
+| genre | avgRating | ratings |
++-------+-----------+---------+
+| Drama | 3.766     | 354529  |
++-------+-----------+---------+
+рядків: 1
+PROFILE: total dbHits = 4
+  ProduceResults@neo4j  rows=1  dbHits=0
+    Projection@neo4j  rows=1  dbHits=0
+      CacheProperties@neo4j  rows=1  dbHits=2
+        NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+час: 33 ms
+
+=== [14/18] ============================================================
+// Крок 6d. Запит 1b частини 3 через поля фільмів (без обходу RATED) — результат має збігтися: 51 фільм
+PROFILE
+MATCH (:Genre {name: 'Thriller'})<-[:HAS_GENRE]-(m:Movie)
+WHERE m.ratingCount >= 100 AND toFloat(m.ratingSum) / m.ratingCount > 4.0
+RETURN count(m) AS movies;
+
++--------+
+| movies |
++--------+
+| 51     |
++--------+
+рядків: 1
+PROFILE: total dbHits = 1377
+  ProduceResults@neo4j  rows=1  dbHits=0
+    EagerAggregation@neo4j  rows=1  dbHits=0
+      Filter@neo4j  rows=51  dbHits=881
+        Expand(All)@neo4j  rows=492  dbHits=494
+          NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+час: 51 ms
+
+=== [15/18] ============================================================
+// Крок 6e. Для порівняння: той самий підрахунок по ребрах RATED
+PROFILE
+MATCH (:Genre {name: 'Thriller'})<-[:HAS_GENRE]-(m:Movie)<-[r:RATED]-(:User)
+WITH m, count(r) AS n, sum(r.rating) AS s
+WHERE n >= 100 AND toFloat(s) / n > 4.0
+RETURN count(m) AS movies;
+
++--------+
+| movies |
++--------+
+| 51     |
++--------+
+рядків: 1
+PROFILE: total dbHits = 571486
+  ProduceResults@neo4j  rows=1  dbHits=0
+    EagerAggregation@neo4j  rows=1  dbHits=0
+      Filter@neo4j  rows=51  dbHits=0
+        EagerAggregation@neo4j  rows=485  dbHits=189680
+          Filter@neo4j  rows=189680  dbHits=189680
+            Expand(All)@neo4j  rows=189680  dbHits=191138
+              Filter@neo4j  rows=492  dbHits=492
+                Expand(All)@neo4j  rows=492  dbHits=494
+                  NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+час: 209 ms
+
+=== [16/18] ============================================================
+// Крок 7. Прибираю денормалізовані поля, щоб граф знову відповідав схемі з частини 1
+// (у реальній системі їх лишили б і оновлювали при кожній новій оцінці).
+MATCH (m:Movie)
+REMOVE m.ratingCount, m.ratingSum
+RETURN count(m) AS moviesCleaned;
+
++---------------+
+| moviesCleaned |
++---------------+
+| 3883          |
++---------------+
+рядків: 1
+зміни: properties_set=7766
+час: 92 ms
+
+=== [17/18] ============================================================
+MATCH (g:Genre)
+REMOVE g.movieCount, g.ratingCount, g.ratingSum
+RETURN count(g) AS genresCleaned;
+
++---------------+
+| genresCleaned |
++---------------+
+| 18            |
++---------------+
+рядків: 1
+зміни: properties_set=54
+час: 23 ms
+
+=== [18/18] ============================================================
+// Крок 8. Оцінка Стратегії 1/2 (вузли-агрегатори за часом) для жанру Drama:
+// на скільки фільмів розпався б вузол, якби між Movie і Genre стояв вузол «жанр + десятиліття»
+MATCH (m:Movie)-[:HAS_GENRE]->(:Genre {name: 'Drama'})
+RETURN m.year / 10 * 10 AS decade, count(m) AS dramaMovies
+ORDER BY decade;
+
++--------+-------------+
+| decade | dramaMovies |
++--------+-------------+
+| 1910   | 2           |
+| 1920   | 14          |
+| 1930   | 26          |
+| 1940   | 44          |
+| 1950   | 62          |
+| 1960   | 69          |
+| 1970   | 84          |
+| 1980   | 211         |
+| 1990   | 1036        |
+| 2000   | 55          |
++--------+-------------+
+рядків: 10
+час: 37 ms

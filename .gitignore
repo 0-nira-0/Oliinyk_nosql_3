@@ -1,0 +1,11 @@
+# Сирі дані MovieLens (ліцензія GroupLens забороняє їх поширювати)
+ml-1m.zip
+ml-1m/
+*.dat
+import/*.csv
+
+# Локальне оточення
+.venv/
+__pycache__/
+.env
+.DS_Store

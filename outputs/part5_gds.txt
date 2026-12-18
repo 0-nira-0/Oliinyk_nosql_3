@@ -1,0 +1,794 @@
+=== [1/35] ============================================================
+// =====================================================================
+// Частина 5. Графові алгоритми через GDS (додаткова)
+// Кроки 1, 2 і очищення взято з умови без змін; мій код — кроки 3+.
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// 5.1. PageRank на графі фільмів
+// ---------------------------------------------------------------------
+
+// Крок 1: матеріалізуємо ребра фільм-фільм через спільних користувачів
+MATCH (m1:Movie)<-[r1:RATED]-(u:User)-[r2:RATED]->(m2:Movie)
+WHERE r1.rating >= 4 AND r2.rating >= 4 AND id(m1) < id(m2)
+WITH m1, m2, count(u) AS weight
+WHERE size([(m1)<-[:RATED]-() | 1]) > 20
+  AND size([(m2)<-[:RATED]-() | 1]) > 20
+WITH m1, m2, weight
+ORDER BY weight DESC
+LIMIT 50000
+MERGE (m1)-[co:CO_RATED]-(m2)
+SET co.weight = weight;
+
+зміни: properties_set=50000, relationships_created=50000
+час: 11827 ms
+
+=== [2/35] ============================================================
+// Крок 2: створюємо проєкцію на основі матеріалізованих ребер
+CALL gds.graph.project(
+  'movieGraph',
+  'Movie',
+  { CO_RATED: { orientation: 'UNDIRECTED', properties: 'weight' } }
+)
+YIELD graphName, nodeCount, relationshipCount;
+
++------------+-----------+-------------------+
+| graphName  | nodeCount | relationshipCount |
++------------+-----------+-------------------+
+| movieGraph | 3883      | 100000            |
++------------+-----------+-------------------+
+рядків: 1
+час: 847 ms
+
+=== [3/35] ============================================================
+// Крок 3a. Скільки фільмів реально мають ребра CO_RATED і який діапазон ваг
+MATCH (m:Movie)-[co:CO_RATED]-()
+WITH m, count(co) AS coDegree, sum(co.weight) AS coWeight
+RETURN count(m) AS moviesWithEdges, min(coDegree) AS minCoDegree,
+       percentileDisc(coDegree, 0.5) AS medianCoDegree, max(coDegree) AS maxCoDegree;
+
++-----------------+-------------+----------------+-------------+
+| moviesWithEdges | minCoDegree | medianCoDegree | maxCoDegree |
++-----------------+-------------+----------------+-------------+
+| 794             | 1           | 66             | 701         |
++-----------------+-------------+----------------+-------------+
+рядків: 1
+час: 45 ms
+
+=== [4/35] ============================================================
+MATCH ()-[co:CO_RATED]->()
+RETURN count(co) AS coRatedEdges, min(co.weight) AS minWeight, max(co.weight) AS maxWeight;
+
++--------------+-----------+-----------+
+| coRatedEdges | minWeight | maxWeight |
++--------------+-----------+-----------+
+| 50000        | 157       | 1960      |
++--------------+-----------+-----------+
+рядків: 1
+час: 45 ms
+
+=== [5/35] ============================================================
+// Крок 3b. Збіжність і розподіл PageRank (режим stats)
+CALL gds.pageRank.stats('movieGraph', {
+  relationshipWeightProperty: 'weight', dampingFactor: 0.85, maxIterations: 100
+})
+YIELD ranIterations, didConverge, centralityDistribution
+RETURN ranIterations, didConverge,
+       round(centralityDistribution.min, 4) AS minScore,
+       round(centralityDistribution.mean, 4) AS meanScore,
+       round(centralityDistribution.max, 4) AS maxScore;
+
++---------------+-------------+----------+-----------+----------+
+| ranIterations | didConverge | minScore | meanScore | maxScore |
++---------------+-------------+----------+-----------+----------+
+| 88            | True        | 0.15     | 0.3238    | 9.9526   |
++---------------+-------------+----------+-----------+----------+
+рядків: 1
+час: 326 ms
+
+=== [6/35] ============================================================
+// Крок 3c. Топ-15 фільмів за зваженим PageRank поруч із їхньою популярністю:
+// popularityRank = місце фільму за кількістю оцінок серед усіх 3883 фільмів.
+CALL gds.pageRank.stream('movieGraph', {
+  relationshipWeightProperty: 'weight', dampingFactor: 0.85, maxIterations: 100
+})
+YIELD nodeId, score
+WITH gds.util.asNode(nodeId) AS m, score
+ORDER BY score DESC
+LIMIT 15
+WITH m, score, COUNT { (m)<-[:RATED]-() } AS ratings,
+     COUNT { (m)<-[r:RATED]-() WHERE r.rating >= 4 } AS highRatings
+RETURN m.title AS movie, round(score, 3) AS pageRank, ratings,
+       COUNT { MATCH (x:Movie) WHERE COUNT { (x)<-[:RATED]-() } > ratings } + 1 AS popularityRank,
+       round(100.0 * highRatings / ratings, 1) AS pctHigh,
+       COUNT { (m)-[:CO_RATED]-() } AS coDegree
+ORDER BY pageRank DESC;
+
++-------------------------------------------------------+----------+---------+----------------+---------+----------+
+| movie                                                 | pageRank | ratings | popularityRank | pctHigh | coDegree |
++-------------------------------------------------------+----------+---------+----------------+---------+----------+
+| American Beauty (1999)                                | 9.953    | 3428    | 1              | 83.2    | 672      |
+| Star Wars: Episode IV - A New Hope (1977)             | 9.449    | 2991    | 2              | 87.7    | 698      |
+| Star Wars: Episode V - The Empire Strikes Back (1980) | 9.413    | 2990    | 3              | 83.9    | 701      |
+| Raiders of the Lost Ark (1981)                        | 8.226    | 2514    | 12             | 89.9    | 671      |
+| Fargo (1996)                                          | 7.286    | 2513    | 13             | 82.5    | 618      |
+| Silence of the Lambs, The (1991)                      | 6.979    | 2578    | 10             | 87.4    | 626      |
+| Godfather, The (1972)                                 | 6.554    | 2223    | 25             | 89.5    | 593      |
+| Matrix, The (1999)                                    | 6.54     | 2590    | 8              | 83.8    | 590      |
+| Shawshank Redemption, The (1994)                      | 6.539    | 2227    | 24             | 91.9    | 598      |
+| Sixth Sense, The (1999)                               | 6.484    | 2459    | 14             | 88      | 588      |
+| Saving Private Ryan (1998)                            | 6.278    | 2653    | 6              | 85.2    | 600      |
+| Back to the Future (1985)                             | 6.036    | 2583    | 9              | 73.9    | 590      |
+| Star Wars: Episode VI - Return of the Jedi (1983)     | 5.835    | 2883    | 4              | 73.8    | 577      |
+| Schindler's List (1993)                               | 5.813    | 2304    | 18             | 89.9    | 582      |
+| Princess Bride, The (1987)                            | 5.691    | 2318    | 17             | 83      | 581      |
++-------------------------------------------------------+----------+---------+----------------+---------+----------+
+рядків: 15
+час: 302 ms
+
+=== [7/35] ============================================================
+// Крок 3d. Наскільки PageRank збігається з простою популярністю:
+// перетин топ-50 за PageRank і топ-50 за кількістю оцінок 4-5.
+CALL gds.pageRank.stream('movieGraph', {
+  relationshipWeightProperty: 'weight', dampingFactor: 0.85, maxIterations: 100
+})
+YIELD nodeId, score
+WITH gds.util.asNode(nodeId) AS m, score
+ORDER BY score DESC
+LIMIT 50
+WITH collect(m) AS topPR
+MATCH (m:Movie)
+WITH topPR, m, COUNT { (m)<-[r:RATED]-() WHERE r.rating >= 4 } AS highRatings
+ORDER BY highRatings DESC
+LIMIT 50
+WITH topPR, collect(m) AS topHigh
+RETURN size([m IN topPR WHERE m IN topHigh]) AS overlapOf50,
+       [m IN topPR WHERE NOT m IN topHigh | m.title][0..8] AS onlyInPageRank,
+       [m IN topHigh WHERE NOT m IN topPR | m.title][0..8] AS onlyInHighRatings;
+
++-------------+-------------------------------------------------------------------+----------------------------------------------------+
+| overlapOf50 | onlyInPageRank                                                    | onlyInHighRatings                                  |
++-------------+-------------------------------------------------------------------+----------------------------------------------------+
+| 48          | [When Harry Met Sally... (1989), Ferris Bueller's Day Off (1986)] | [Toy Story 2 (1999), 2001: A Space Odyssey (1968)] |
++-------------+-------------------------------------------------------------------+----------------------------------------------------+
+рядків: 1
+час: 527 ms
+
+=== [8/35] ============================================================
+// Крок 3e. Фільми, у яких PageRank найбільше випереджає популярність
+// (серед фільмів з ребрами CO_RATED): «центральні» для фанатів, хоча оцінок не найбільше.
+CALL gds.pageRank.stream('movieGraph', {
+  relationshipWeightProperty: 'weight', dampingFactor: 0.85, maxIterations: 100
+})
+YIELD nodeId, score
+WITH gds.util.asNode(nodeId) AS m, score
+WHERE COUNT { (m)-[:CO_RATED]-() } > 0
+WITH m, score ORDER BY score DESC
+WITH collect({m: m, score: score}) AS ranked
+UNWIND range(0, 99) AS i
+WITH ranked[i].m AS m, ranked[i].score AS score, i + 1 AS pageRankRank
+WITH m, score, pageRankRank, COUNT { (m)<-[:RATED]-() } AS ratings
+WITH m, score, pageRankRank, ratings,
+     COUNT { MATCH (x:Movie) WHERE COUNT { (x)<-[:RATED]-() } > ratings } + 1 AS popularityRank
+RETURN m.title AS movie, pageRankRank, popularityRank, ratings, round(score, 3) AS pageRank
+ORDER BY popularityRank - pageRankRank DESC
+LIMIT 10;
+
++---------------------------+--------------+----------------+---------+----------+
+| movie                     | pageRankRank | popularityRank | ratings | pageRank |
++---------------------------+--------------+----------------+---------+----------+
+| Sting, The (1973)         | 84           | 188            | 1049    | 2.343    |
+| Rear Window (1954)        | 86           | 187            | 1050    | 2.326    |
+| Citizen Kane (1941)       | 77           | 160            | 1116    | 2.422    |
+| M*A*S*H (1970)            | 93           | 166            | 1099    | 2.195    |
+| Young Frankenstein (1974) | 66           | 133            | 1193    | 2.618    |
+| Apocalypse Now (1979)     | 71           | 137            | 1176    | 2.549    |
+| Chinatown (1974)          | 72           | 134            | 1185    | 2.527    |
+| This Is Spinal Tap (1984) | 97           | 159            | 1118    | 2.156    |
+| Untouchables, The (1987)  | 91           | 152            | 1127    | 2.251    |
+| Platoon (1986)            | 92           | 146            | 1143    | 2.197    |
++---------------------------+--------------+----------------+---------+----------+
+рядків: 10
+час: 375 ms
+
+=== [9/35] ============================================================
+// Крок 3f. Візуалізація для Neo4j Browser (screenshots/part5_pagerank_graph.png)
+// топ-12 фільмів і найсильніші ребра CO_RATED між ними
+CALL gds.pageRank.stream('movieGraph', {relationshipWeightProperty: 'weight', dampingFactor: 0.85, maxIterations: 100})
+YIELD nodeId, score
+WITH gds.util.asNode(nodeId) AS m, score ORDER BY score DESC LIMIT 12
+WITH collect(m) AS top
+UNWIND top AS a
+MATCH (a)-[c:CO_RATED]->(b) WHERE b IN top AND c.weight >= 1000
+RETURN a, c, b;
+
++----------------------------------------------------------------------------------------------------+----------------------------+----------------------------------------------------------------------------------------------------+
+| a                                                                                                  | c                          | b                                                                                                  |
++----------------------------------------------------------------------------------------------------+----------------------------+----------------------------------------------------------------------------------------------------+
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1293}] | (:Movie {movieId: 1270, title: Back to the Future (1985), year: 1985})                             |
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1232}] | (:Movie {movieId: 593, title: Silence of the Lambs, The (1991), year: 1991})                       |
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1178}] | (:Movie {movieId: 2762, title: Sixth Sense, The (1999), year: 1999})                               |
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1272}] | (:Movie {movieId: 858, title: Godfather, The (1972), year: 1972})                                  |
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1127}] | (:Movie {movieId: 608, title: Fargo (1996), year: 1996})                                           |
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1480}] | (:Movie {movieId: 2571, title: Matrix, The (1999), year: 1999})                                    |
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1960}] | (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) |
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1144}] | (:Movie {movieId: 318, title: Shawshank Redemption, The (1994), year: 1994})                       |
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1667}] | (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        |
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1329}] | (:Movie {movieId: 2858, title: American Beauty (1999), year: 1999})                                |
+| (:Movie {movieId: 260, title: Star Wars: Episode IV - A New Hope (1977), year: 1977})              | [:CO_RATED {weight: 1311}] | (:Movie {movieId: 2028, title: Saving Private Ryan (1998), year: 1998})                            |
+| (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) | [:CO_RATED {weight: 1620}] | (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        |
+| (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) | [:CO_RATED {weight: 1462}] | (:Movie {movieId: 2571, title: Matrix, The (1999), year: 1999})                                    |
+| (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) | [:CO_RATED {weight: 1283}] | (:Movie {movieId: 1270, title: Back to the Future (1985), year: 1985})                             |
+| (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) | [:CO_RATED {weight: 1313}] | (:Movie {movieId: 2858, title: American Beauty (1999), year: 1999})                                |
+| (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) | [:CO_RATED {weight: 1144}] | (:Movie {movieId: 2762, title: Sixth Sense, The (1999), year: 1999})                               |
+| (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) | [:CO_RATED {weight: 1311}] | (:Movie {movieId: 2028, title: Saving Private Ryan (1998), year: 1998})                            |
+| (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        | [:CO_RATED {weight: 1064}] | (:Movie {movieId: 2762, title: Sixth Sense, The (1999), year: 1999})                               |
+| (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        | [:CO_RATED {weight: 1146}] | (:Movie {movieId: 1270, title: Back to the Future (1985), year: 1985})                             |
+| (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        | [:CO_RATED {weight: 1243}] | (:Movie {movieId: 2028, title: Saving Private Ryan (1998), year: 1998})                            |
+| (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        | [:CO_RATED {weight: 1177}] | (:Movie {movieId: 2858, title: American Beauty (1999), year: 1999})                                |
+| (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        | [:CO_RATED {weight: 1235}] | (:Movie {movieId: 2571, title: Matrix, The (1999), year: 1999})                                    |
+| (:Movie {movieId: 608, title: Fargo (1996), year: 1996})                                           | [:CO_RATED {weight: 1025}] | (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        |
+| (:Movie {movieId: 608, title: Fargo (1996), year: 1996})                                           | [:CO_RATED {weight: 1376}] | (:Movie {movieId: 2858, title: American Beauty (1999), year: 1999})                                |
+| (:Movie {movieId: 608, title: Fargo (1996), year: 1996})                                           | [:CO_RATED {weight: 1073}] | (:Movie {movieId: 858, title: Godfather, The (1972), year: 1972})                                  |
+| (:Movie {movieId: 608, title: Fargo (1996), year: 1996})                                           | [:CO_RATED {weight: 1070}] | (:Movie {movieId: 2762, title: Sixth Sense, The (1999), year: 1999})                               |
+| (:Movie {movieId: 608, title: Fargo (1996), year: 1996})                                           | [:CO_RATED {weight: 1108}] | (:Movie {movieId: 2028, title: Saving Private Ryan (1998), year: 1998})                            |
+| (:Movie {movieId: 608, title: Fargo (1996), year: 1996})                                           | [:CO_RATED {weight: 1097}] | (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) |
+| (:Movie {movieId: 593, title: Silence of the Lambs, The (1991), year: 1991})                       | [:CO_RATED {weight: 1080}] | (:Movie {movieId: 858, title: Godfather, The (1972), year: 1972})                                  |
+| (:Movie {movieId: 593, title: Silence of the Lambs, The (1991), year: 1991})                       | [:CO_RATED {weight: 1159}] | (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        |
+| (:Movie {movieId: 593, title: Silence of the Lambs, The (1991), year: 1991})                       | [:CO_RATED {weight: 1264}] | (:Movie {movieId: 2028, title: Saving Private Ryan (1998), year: 1998})                            |
+| (:Movie {movieId: 593, title: Silence of the Lambs, The (1991), year: 1991})                       | [:CO_RATED {weight: 1398}] | (:Movie {movieId: 2858, title: American Beauty (1999), year: 1999})                                |
+| (:Movie {movieId: 593, title: Silence of the Lambs, The (1991), year: 1991})                       | [:CO_RATED {weight: 1339}] | (:Movie {movieId: 608, title: Fargo (1996), year: 1996})                                           |
+| (:Movie {movieId: 593, title: Silence of the Lambs, The (1991), year: 1991})                       | [:CO_RATED {weight: 1122}] | (:Movie {movieId: 2571, title: Matrix, The (1999), year: 1999})                                    |
+| (:Movie {movieId: 593, title: Silence of the Lambs, The (1991), year: 1991})                       | [:CO_RATED {weight: 1256}] | (:Movie {movieId: 2762, title: Sixth Sense, The (1999), year: 1999})                               |
+| (:Movie {movieId: 593, title: Silence of the Lambs, The (1991), year: 1991})                       | [:CO_RATED {weight: 1229}] | (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) |
+| (:Movie {movieId: 858, title: Godfather, The (1972), year: 1972})                                  | [:CO_RATED {weight: 1154}] | (:Movie {movieId: 2858, title: American Beauty (1999), year: 1999})                                |
+| (:Movie {movieId: 858, title: Godfather, The (1972), year: 1972})                                  | [:CO_RATED {weight: 1158}] | (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        |
+| (:Movie {movieId: 858, title: Godfather, The (1972), year: 1972})                                  | [:CO_RATED {weight: 1198}] | (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) |
+| (:Movie {movieId: 858, title: Godfather, The (1972), year: 1972})                                  | [:CO_RATED {weight: 1077}] | (:Movie {movieId: 2028, title: Saving Private Ryan (1998), year: 1998})                            |
+| (:Movie {movieId: 2571, title: Matrix, The (1999), year: 1999})                                    | [:CO_RATED {weight: 1140}] | (:Movie {movieId: 2762, title: Sixth Sense, The (1999), year: 1999})                               |
+| (:Movie {movieId: 2571, title: Matrix, The (1999), year: 1999})                                    | [:CO_RATED {weight: 1221}] | (:Movie {movieId: 2858, title: American Beauty (1999), year: 1999})                                |
+| (:Movie {movieId: 318, title: Shawshank Redemption, The (1994), year: 1994})                       | [:CO_RATED {weight: 1153}] | (:Movie {movieId: 1196, title: Star Wars: Episode V - The Empire Strikes Back (1980), year: 1980}) |
+| (:Movie {movieId: 318, title: Shawshank Redemption, The (1994), year: 1994})                       | [:CO_RATED {weight: 1003}] | (:Movie {movieId: 2571, title: Matrix, The (1999), year: 1999})                                    |
+| (:Movie {movieId: 318, title: Shawshank Redemption, The (1994), year: 1994})                       | [:CO_RATED {weight: 1211}] | (:Movie {movieId: 608, title: Fargo (1996), year: 1996})                                           |
+| (:Movie {movieId: 318, title: Shawshank Redemption, The (1994), year: 1994})                       | [:CO_RATED {weight: 1232}] | (:Movie {movieId: 2028, title: Saving Private Ryan (1998), year: 1998})                            |
+| (:Movie {movieId: 318, title: Shawshank Redemption, The (1994), year: 1994})                       | [:CO_RATED {weight: 1318}] | (:Movie {movieId: 2858, title: American Beauty (1999), year: 1999})                                |
+| (:Movie {movieId: 318, title: Shawshank Redemption, The (1994), year: 1994})                       | [:CO_RATED {weight: 1132}] | (:Movie {movieId: 2762, title: Sixth Sense, The (1999), year: 1999})                               |
+| (:Movie {movieId: 318, title: Shawshank Redemption, The (1994), year: 1994})                       | [:CO_RATED {weight: 1377}] | (:Movie {movieId: 593, title: Silence of the Lambs, The (1991), year: 1991})                       |
+| (:Movie {movieId: 318, title: Shawshank Redemption, The (1994), year: 1994})                       | [:CO_RATED {weight: 1099}] | (:Movie {movieId: 1198, title: Raiders of the Lost Ark (1981), year: 1981})                        |
+| (:Movie {movieId: 2762, title: Sixth Sense, The (1999), year: 1999})                               | [:CO_RATED {weight: 1341}] | (:Movie {movieId: 2858, title: American Beauty (1999), year: 1999})                                |
+| (:Movie {movieId: 2028, title: Saving Private Ryan (1998), year: 1998})                            | [:CO_RATED {weight: 1102}] | (:Movie {movieId: 2762, title: Sixth Sense, The (1999), year: 1999})                               |
+| (:Movie {movieId: 2028, title: Saving Private Ryan (1998), year: 1998})                            | [:CO_RATED {weight: 1242}] | (:Movie {movieId: 2571, title: Matrix, The (1999), year: 1999})                                    |
+| (:Movie {movieId: 2028, title: Saving Private Ryan (1998), year: 1998})                            | [:CO_RATED {weight: 1310}] | (:Movie {movieId: 2858, title: American Beauty (1999), year: 1999})                                |
+| (:Movie {movieId: 1270, title: Back to the Future (1985), year: 1985})                             | [:CO_RATED {weight: 1023}] | (:Movie {movieId: 2571, title: Matrix, The (1999), year: 1999})                                    |
++----------------------------------------------------------------------------------------------------+----------------------------+----------------------------------------------------------------------------------------------------+
+рядків: 55
+час: 169 ms
+
+=== [10/35] ============================================================
+// Крок 4: видаляємо проєкцію та тимчасові ребра
+CALL gds.graph.drop('movieGraph');
+
++------------+----------+------------------+-------------+-------------+-----------+-------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------+-------------------------------------+-------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| graphName  | database | databaseLocation | memoryUsage | sizeInBytes | nodeCount | relationshipCount | configuration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | density | creationTime                        | modificationTime                    | schema                                                                                                                                  | schemaWithOrientation                                                                                                                                                        |
++------------+----------+------------------+-------------+-------------+-----------+-------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------+-------------------------------------+-------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| movieGraph | neo4j    | local            |             | -1          | 3883      | 100000            | {relationshipProjection: {CO_RATED: {aggregation: DEFAULT, orientation: UNDIRECTED, indexInverse: False, properties: {weight: {aggregation: DEFAULT, property: weight, defaultValue: null}}, type: CO_RATED}}, readConcurrency: 4, relationshipProperties: {}, nodeProperties: {}, jobId: 77a7c069-712e-4053-a8e4-c4765a154b73, nodeProjection: {Movie: {label: Movie, properties: {}}}, logProgress: True, creationTime: 2026-12-04T21:26:16.783660877+00:00, validateRelationships: False, sudo: False} | 0.0066  | 2026-12-04T21:26:16.783660877+00:00 | 2026-12-04T21:26:17.611065586+00:00 | {graphProperties: {}, nodes: {Movie: {}}, relationships: {CO_RATED: {weight: Float (DefaultValue(NaN), PERSISTENT, Aggregation.NONE)}}} | {graphProperties: {}, nodes: {Movie: {}}, relationships: {CO_RATED: {direction: UNDIRECTED, properties: {weight: Float (DefaultValue(NaN), PERSISTENT, Aggregation.NONE)}}}} |
++------------+----------+------------------+-------------+-------------+-----------+-------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------+-------------------------------------+-------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+рядків: 1
+час: 16 ms
+
+=== [11/35] ============================================================
+MATCH ()-[co:CO_RATED]-() DELETE co;
+
+зміни: relationships_deleted=50000
+час: 431 ms
+
+=== [12/35] ============================================================
+// ---------------------------------------------------------------------
+// 5.2. Виявлення спільнот (Louvain)
+// ---------------------------------------------------------------------
+
+// Крок 1: матеріалізуємо ребра користувач-користувач через спільні фільми
+// Поріг підвищено з >= 4 до = 5, як дозволяє умова: з >= 4 запит упирається
+// в ліміт пам'яті транзакції 1.4 GiB (див. outputs/part5_similar_ge4_error.txt).
+MATCH (u1:User)-[r1:RATED]->(m:Movie)<-[r2:RATED]-(u2:User)
+WHERE r1.rating = 5 AND r2.rating = 5 AND id(u1) < id(u2)
+WITH u1, u2, count(m) AS weight
+WITH u1, u2, weight
+ORDER BY weight DESC
+LIMIT 50000
+MERGE (u1)-[sim:SIMILAR]-(u2)
+SET sim.weight = weight;
+
+зміни: properties_set=50000, relationships_created=50000
+час: 54057 ms
+
+=== [13/35] ============================================================
+// Крок 2: створюємо проєкцію
+CALL gds.graph.project(
+  'userSimilarity',
+  'User',
+  { SIMILAR: { orientation: 'UNDIRECTED', properties: 'weight' } }
+)
+YIELD graphName, nodeCount, relationshipCount;
+
++----------------+-----------+-------------------+
+| graphName      | nodeCount | relationshipCount |
++----------------+-----------+-------------------+
+| userSimilarity | 6040      | 100000            |
++----------------+-----------+-------------------+
+рядків: 1
+час: 76 ms
+
+=== [14/35] ============================================================
+// Крок 3a. Хто взагалі потрапив у граф схожості: LIMIT 50000 бере найсильніші пари,
+// а це переважно користувачі з дуже великою кількістю оцінок.
+MATCH (u:User)
+WITH u, COUNT { (u)-[:SIMILAR]-() } AS simDegree, COUNT { (u)-[:RATED]->() } AS ratings
+RETURN simDegree > 0 AS inSimilarityGraph, count(u) AS users,
+       percentileDisc(ratings, 0.5) AS medianRatings, min(ratings) AS minRatings
+ORDER BY inSimilarityGraph DESC;
+
++-------------------+-------+---------------+------------+
+| inSimilarityGraph | users | medianRatings | minRatings |
++-------------------+-------+---------------+------------+
+| True              | 1470  | 300           | 51         |
+| False             | 4570  | 65            | 20         |
++-------------------+-------+---------------+------------+
+рядків: 2
+час: 29 ms
+
+=== [15/35] ============================================================
+MATCH ()-[s:SIMILAR]->()
+RETURN count(s) AS similarEdges, min(s.weight) AS minWeight,
+       percentileDisc(s.weight, 0.5) AS medianWeight, max(s.weight) AS maxWeight;
+
++--------------+-----------+--------------+-----------+
+| similarEdges | minWeight | medianWeight | maxWeight |
++--------------+-----------+--------------+-----------+
+| 50000        | 32        | 39           | 223       |
++--------------+-----------+--------------+-----------+
+рядків: 1
+час: 26 ms
+
+=== [16/35] ============================================================
+// Крок 3b. Louvain: записую номер спільноти у властивість community
+// (concurrency: 1 — щоб результат відтворювався між запусками).
+CALL gds.louvain.write('userSimilarity', {
+  relationshipWeightProperty: 'weight', writeProperty: 'community', concurrency: 1
+})
+YIELD communityCount, modularity, ranLevels, nodePropertiesWritten
+RETURN communityCount, round(modularity, 4) AS modularity, ranLevels, nodePropertiesWritten;
+
++----------------+------------+-----------+-----------------------+
+| communityCount | modularity | ranLevels | nodePropertiesWritten |
++----------------+------------+-----------+-----------------------+
+| 4574           | 0.1684     | 1         | 6040                  |
++----------------+------------+-----------+-----------------------+
+рядків: 1
+час: 408 ms
+
+=== [17/35] ============================================================
+// Крок 3c. Розподіл розмірів спільнот: окремо одиночки (користувачі без ребер SIMILAR)
+MATCH (u:User)
+WITH u.community AS community, count(u) AS size
+WITH community, size,
+     CASE WHEN size = 1 THEN '1) одиночки'
+          WHEN size < 10 THEN '2) 2-9'
+          WHEN size < 100 THEN '3) 10-99'
+          ELSE '4) 100+' END AS sizeBucket
+RETURN sizeBucket, count(community) AS communities, sum(size) AS users
+ORDER BY sizeBucket;
+
++-------------+-------------+-------+
+| sizeBucket  | communities | users |
++-------------+-------------+-------+
+| 1) одиночки | 4570        | 4570  |
+| 4) 100+     | 4           | 1470  |
++-------------+-------------+-------+
+рядків: 2
+час: 22 ms
+
+=== [18/35] ============================================================
+// Крок 3d. 10 найбільших спільнот: розмір і демографія
+MATCH (u:User)
+WITH u.community AS community, count(u) AS size,
+     round(100.0 * sum(CASE WHEN u.gender = 'F' THEN 1 ELSE 0 END) / count(u), 1) AS pctFemale,
+     percentileDisc(u.age, 0.5) AS medianAgeGroup,
+     percentileDisc(COUNT { (u)-[:RATED]->() }, 0.5) AS medianRatings
+WHERE size > 1
+RETURN community, size, pctFemale, medianAgeGroup, medianRatings
+ORDER BY size DESC, community
+LIMIT 10;
+
++-----------+------+-----------+----------------+---------------+
+| community | size | pctFemale | medianAgeGroup | medianRatings |
++-----------+------+-----------+----------------+---------------+
+| 4276      | 765  | 23.4      | 25             | 250           |
+| 4168      | 308  | 27.6      | 35             | 328           |
+| 3557      | 297  | 19.5      | 25             | 354           |
+| 1979      | 100  | 19        | 25             | 485           |
++-----------+------+-----------+----------------+---------------+
+рядків: 4
+час: 47 ms
+
+=== [19/35] ============================================================
+// Крок 4a. Три найпопулярніші жанри кожної з 10 найбільших спільнот
+// (кількість оцінок 4-5 у фільмах жанру від учасників спільноти)
+MATCH (u:User)
+WITH u.community AS community, count(u) AS size
+WHERE size > 1
+WITH community, size ORDER BY size DESC, community LIMIT 10
+MATCH (u:User {community: community})-[r:RATED]->(m:Movie)-[:HAS_GENRE]->(g:Genre)
+WHERE r.rating >= 4
+WITH community, size, g.name AS genre, count(*) AS likes
+ORDER BY community, likes DESC
+WITH community, size, collect(genre + ' (' + likes + ')')[0..3] AS top3Genres
+RETURN community, size, top3Genres
+ORDER BY size DESC, community;
+
++-----------+------+---------------------------------------------------+
+| community | size | top3Genres                                        |
++-----------+------+---------------------------------------------------+
+| 4276      | 765  | [Drama (57371), Comedy (45603), Action (30598)]   |
+| 4168      | 308  | [Drama (35678), Comedy (25987), Thriller (12393)] |
+| 3557      | 297  | [Comedy (27940), Action (25025), Drama (24590)]   |
+| 1979      | 100  | [Drama (14621), Comedy (11430), Action (6006)]    |
++-----------+------+---------------------------------------------------+
+рядків: 4
+час: 456 ms
+
+=== [20/35] ============================================================
+// Крок 4b. Те саме, але з поправкою на загальну популярність жанру (lift):
+// частка жанру в лайках спільноти / частка жанру в усіх лайках датасету.
+// Drama і Comedy в абсолютних числах перемагають скрізь, lift показує, чим спільнота відрізняється.
+MATCH (:User)-[r:RATED]->(:Movie)-[:HAS_GENRE]->(g:Genre)
+WHERE r.rating >= 4
+WITH g.name AS genre, count(*) AS likes
+WITH collect({genre: genre, likes: likes}) AS globalRows, sum(likes) AS globalTotal
+MATCH (u:User)
+WITH globalRows, globalTotal, u.community AS community, count(u) AS size
+WHERE size > 1
+WITH globalRows, globalTotal, community, size ORDER BY size DESC, community LIMIT 10
+MATCH (u:User {community: community})-[r:RATED]->(m:Movie)-[:HAS_GENRE]->(g:Genre)
+WHERE r.rating >= 4
+WITH globalRows, globalTotal, community, size, g.name AS genre, count(*) AS likes
+WITH globalRows, globalTotal, community, size, collect({genre: genre, likes: likes}) AS rows, sum(likes) AS total
+UNWIND rows AS row
+WITH community, size, row.genre AS genre,
+     (toFloat(row.likes) / total) /
+     (toFloat([x IN globalRows WHERE x.genre = row.genre][0].likes) / globalTotal) AS lift,
+     row.likes AS likes
+WHERE likes >= 30
+WITH community, size, genre, lift ORDER BY community, lift DESC
+WITH community, size, collect(genre + ' x' + toString(round(lift, 2)))[0..3] AS top3ByLift
+RETURN community, size, top3ByLift
+ORDER BY size DESC, community;
+
++-----------+------+-----------------------------------------------------+
+| community | size | top3ByLift                                          |
++-----------+------+-----------------------------------------------------+
+| 4276      | 765  | [Documentary x1.2, Drama x1.08, Crime x1.07]        |
+| 4168      | 308  | [Film-Noir x1.74, Documentary x1.59, Musical x1.43] |
+| 3557      | 297  | [Children's x1.29, Action x1.27, Adventure x1.25]   |
+| 1979      | 100  | [Documentary x2.1, Crime x1.21, Drama x1.2]         |
++-----------+------+-----------------------------------------------------+
+рядків: 4
+час: 777 ms
+
+=== [21/35] ============================================================
+// Крок 4c. Найулюбленіші фільми найбільших спільнот (для перевірки «на око»)
+MATCH (u:User)
+WITH u.community AS community, count(u) AS size
+WHERE size > 1
+WITH community, size ORDER BY size DESC, community LIMIT 4
+MATCH (u:User {community: community})-[r:RATED]->(m:Movie)
+WHERE r.rating >= 4
+WITH community, size, m, count(*) AS likes
+ORDER BY community, likes DESC, m.title
+WITH community, size, collect(m.title + ' (' + likes + ')')[0..5] AS topMovies
+RETURN community, size, topMovies
+ORDER BY size DESC;
+
++-----------+------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| community | size | topMovies                                                                                                                                                                                                                               |
++-----------+------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| 4276      | 765  | [Star Wars: Episode V - The Empire Strikes Back (1980) (543), American Beauty (1999) (523), Star Wars: Episode IV - A New Hope (1977) (521), Fargo (1996) (489), Silence of the Lambs, The (1991) (485)]                                |
+| 4168      | 308  | [Godfather, The (1972) (249), Casablanca (1942) (244), Annie Hall (1977) (233), Chinatown (1974) (231), North by Northwest (1959) (226)]                                                                                                |
+| 3557      | 297  | [Star Wars: Episode V - The Empire Strikes Back (1980) (265), Star Wars: Episode IV - A New Hope (1977) (258), Raiders of the Lost Ark (1981) (253), Star Wars: Episode VI - Return of the Jedi (1983) (251), Matrix, The (1999) (250)] |
+| 1979      | 100  | [American Beauty (1999) (96), Fargo (1996) (93), L.A. Confidential (1997) (91), Being John Malkovich (1999) (88), Pulp Fiction (1994) (88)]                                                                                             |
++-----------+------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+рядків: 4
+час: 185 ms
+
+=== [22/35] ============================================================
+// Крок 4d. Візуалізація спільнот (screenshots/part5_louvain_graph.png).
+// Віртуальні вузли APOC отримують лейбл Community_<id>, тож Browser фарбує їх за спільнотою.
+// по 10 найзв'язніших користувачів з кожної з 4 спільнот, по 3 найсильніші ребра SIMILAR
+MATCH (u:User) WITH u.community AS c, count(*) AS size WHERE size > 1
+MATCH (u:User {community: c})
+WITH c, u, COUNT { (u)-[:SIMILAR]-() } AS d ORDER BY c, d DESC
+WITH c, collect(u)[0..10] AS members
+UNWIND members AS u
+WITH collect(u) AS sample
+WITH sample, apoc.map.fromLists([x IN sample | toString(x.userId)],
+     [x IN sample | apoc.create.vNode(['Community_' + x.community], {userId: x.userId, community: x.community})]) AS vm
+UNWIND sample AS u
+MATCH (u)-[s:SIMILAR]-(v) WHERE v IN sample AND u.userId < v.userId
+WITH vm, u, s, v ORDER BY s.weight DESC
+WITH vm, u, collect({s: s, v: v})[0..3] AS strongest
+UNWIND strongest AS st
+RETURN vm[toString(u.userId)] AS a,
+       apoc.create.vRelationship(vm[toString(u.userId)], 'SIMILAR', {weight: st.s.weight}, vm[toString(st.v.userId)]) AS r,
+       vm[toString(st.v.userId)] AS b;
+
++---------------------------------------------------+--------------------------+---------------------------------------------------+
+| a                                                 | r                        | b                                                 |
++---------------------------------------------------+--------------------------+---------------------------------------------------+
+| (:Community_4168 {community: 4168, userId: 4169}) | [:SIMILAR {weight: 223}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4168 {community: 4168, userId: 4169}) | [:SIMILAR {weight: 209}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4168 {community: 4168, userId: 4169}) | [:SIMILAR {weight: 146}] | (:Community_4276 {community: 4276, userId: 5795}) |
+| (:Community_4276 {community: 4276, userId: 4277}) | [:SIMILAR {weight: 209}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4276 {community: 4276, userId: 4277}) | [:SIMILAR {weight: 208}] | (:Community_4276 {community: 4276, userId: 4448}) |
+| (:Community_4276 {community: 4276, userId: 4277}) | [:SIMILAR {weight: 177}] | (:Community_4276 {community: 4276, userId: 5795}) |
+| (:Community_4276 {community: 4276, userId: 1285}) | [:SIMILAR {weight: 205}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4276 {community: 4276, userId: 1285}) | [:SIMILAR {weight: 165}] | (:Community_4276 {community: 4276, userId: 4448}) |
+| (:Community_4276 {community: 4276, userId: 1285}) | [:SIMILAR {weight: 162}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4276 {community: 4276, userId: 3391}) | [:SIMILAR {weight: 180}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4276 {community: 4276, userId: 3391}) | [:SIMILAR {weight: 136}] | (:Community_4276 {community: 4276, userId: 3539}) |
+| (:Community_4276 {community: 4276, userId: 3391}) | [:SIMILAR {weight: 134}] | (:Community_4276 {community: 4276, userId: 4448}) |
+| (:Community_3557 {community: 3557, userId: 2909}) | [:SIMILAR {weight: 177}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_3557 {community: 3557, userId: 2909}) | [:SIMILAR {weight: 159}] | (:Community_4276 {community: 4276, userId: 4448}) |
+| (:Community_3557 {community: 3557, userId: 2909}) | [:SIMILAR {weight: 115}] | (:Community_4276 {community: 4276, userId: 3391}) |
+| (:Community_4276 {community: 4276, userId: 1835}) | [:SIMILAR {weight: 177}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4276 {community: 4276, userId: 1835}) | [:SIMILAR {weight: 159}] | (:Community_4276 {community: 4276, userId: 3391}) |
+| (:Community_4276 {community: 4276, userId: 1835}) | [:SIMILAR {weight: 136}] | (:Community_4276 {community: 4276, userId: 5795}) |
+| (:Community_4276 {community: 4276, userId: 549})  | [:SIMILAR {weight: 173}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4276 {community: 4276, userId: 549})  | [:SIMILAR {weight: 165}] | (:Community_4276 {community: 4276, userId: 4448}) |
+| (:Community_4276 {community: 4276, userId: 549})  | [:SIMILAR {weight: 158}] | (:Community_4276 {community: 4276, userId: 3391}) |
+| (:Community_4168 {community: 4168, userId: 2507}) | [:SIMILAR {weight: 163}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4168 {community: 4168, userId: 2507}) | [:SIMILAR {weight: 148}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4168 {community: 4168, userId: 2507}) | [:SIMILAR {weight: 141}] | (:Community_4168 {community: 4168, userId: 4169}) |
+| (:Community_1979 {community: 1979, userId: 524})  | [:SIMILAR {weight: 161}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_1979 {community: 1979, userId: 524})  | [:SIMILAR {weight: 126}] | (:Community_4276 {community: 4276, userId: 1285}) |
+| (:Community_1979 {community: 1979, userId: 524})  | [:SIMILAR {weight: 126}] | (:Community_4276 {community: 4276, userId: 3391}) |
+| (:Community_4168 {community: 4168, userId: 1333}) | [:SIMILAR {weight: 159}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4168 {community: 4168, userId: 1333}) | [:SIMILAR {weight: 141}] | (:Community_4276 {community: 4276, userId: 4448}) |
+| (:Community_4168 {community: 4168, userId: 1333}) | [:SIMILAR {weight: 120}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4276 {community: 4276, userId: 5100}) | [:SIMILAR {weight: 156}] | (:Community_4276 {community: 4276, userId: 5795}) |
+| (:Community_4276 {community: 4276, userId: 5100}) | [:SIMILAR {weight: 141}] | (:Community_4168 {community: 4168, userId: 5954}) |
+| (:Community_4276 {community: 4276, userId: 5100}) | [:SIMILAR {weight: 90}]  | (:Community_1979 {community: 1979, userId: 5614}) |
+| (:Community_4168 {community: 4168, userId: 1015}) | [:SIMILAR {weight: 153}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4168 {community: 4168, userId: 1015}) | [:SIMILAR {weight: 140}] | (:Community_4276 {community: 4276, userId: 1285}) |
+| (:Community_4168 {community: 4168, userId: 1015}) | [:SIMILAR {weight: 138}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4276 {community: 4276, userId: 839})  | [:SIMILAR {weight: 153}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4276 {community: 4276, userId: 839})  | [:SIMILAR {weight: 123}] | (:Community_4276 {community: 4276, userId: 1285}) |
+| (:Community_4276 {community: 4276, userId: 839})  | [:SIMILAR {weight: 122}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4168 {community: 4168, userId: 424})  | [:SIMILAR {weight: 152}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4168 {community: 4168, userId: 424})  | [:SIMILAR {weight: 124}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4168 {community: 4168, userId: 424})  | [:SIMILAR {weight: 122}] | (:Community_4276 {community: 4276, userId: 1285}) |
+| (:Community_4276 {community: 4276, userId: 4448}) | [:SIMILAR {weight: 149}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4276 {community: 4276, userId: 4448}) | [:SIMILAR {weight: 134}] | (:Community_4168 {community: 4168, userId: 5954}) |
+| (:Community_4276 {community: 4276, userId: 4448}) | [:SIMILAR {weight: 125}] | (:Community_4276 {community: 4276, userId: 5795}) |
+| (:Community_4168 {community: 4168, userId: 1586}) | [:SIMILAR {weight: 142}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4168 {community: 4168, userId: 1586}) | [:SIMILAR {weight: 125}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4168 {community: 4168, userId: 1586}) | [:SIMILAR {weight: 115}] | (:Community_4276 {community: 4276, userId: 4448}) |
+| (:Community_4168 {community: 4168, userId: 3080}) | [:SIMILAR {weight: 138}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4168 {community: 4168, userId: 3080}) | [:SIMILAR {weight: 113}] | (:Community_4276 {community: 4276, userId: 3391}) |
+| (:Community_4168 {community: 4168, userId: 3080}) | [:SIMILAR {weight: 105}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4168 {community: 4168, userId: 1635}) | [:SIMILAR {weight: 138}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4168 {community: 4168, userId: 1635}) | [:SIMILAR {weight: 106}] | (:Community_4276 {community: 4276, userId: 4448}) |
+| (:Community_4168 {community: 4168, userId: 1635}) | [:SIMILAR {weight: 104}] | (:Community_4276 {community: 4276, userId: 5100}) |
+| (:Community_4276 {community: 4276, userId: 3539}) | [:SIMILAR {weight: 137}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_4276 {community: 4276, userId: 3539}) | [:SIMILAR {weight: 119}] | (:Community_4276 {community: 4276, userId: 5795}) |
+| (:Community_4276 {community: 4276, userId: 3539}) | [:SIMILAR {weight: 118}] | (:Community_4276 {community: 4276, userId: 4448}) |
+| (:Community_3557 {community: 3557, userId: 412})  | [:SIMILAR {weight: 133}] | (:Community_4276 {community: 4276, userId: 4277}) |
+| (:Community_3557 {community: 3557, userId: 412})  | [:SIMILAR {weight: 121}] | (:Community_4276 {community: 4276, userId: 4448}) |
+| (:Community_3557 {community: 3557, userId: 412})  | [:SIMILAR {weight: 114}] | (:Community_4276 {community: 4276, userId: 5100}) |
++---------------------------------------------------+--------------------------+---------------------------------------------------+
+рядків: 114 (показано 60)
+час: 94 ms
+
+=== [23/35] ============================================================
+// Крок 5: видаляємо проєкцію та тимчасові ребра (+ записану властивість community)
+CALL gds.graph.drop('userSimilarity');
+
++----------------+----------+------------------+-------------+-------------+-----------+-------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------+-------------------------------------+-------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| graphName      | database | databaseLocation | memoryUsage | sizeInBytes | nodeCount | relationshipCount | configuration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | density | creationTime                        | modificationTime                    | schema                                                                                                                                | schemaWithOrientation                                                                                                                                                      |
++----------------+----------+------------------+-------------+-------------+-----------+-------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------+-------------------------------------+-------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| userSimilarity | neo4j    | local            |             | -1          | 6040      | 100000            | {relationshipProjection: {SIMILAR: {aggregation: DEFAULT, orientation: UNDIRECTED, indexInverse: False, properties: {weight: {aggregation: DEFAULT, property: weight, defaultValue: null}}, type: SIMILAR}}, readConcurrency: 4, relationshipProperties: {}, nodeProperties: {}, jobId: 97512795-8084-450b-90ec-f6d076e7cb57, nodeProjection: {User: {label: User, properties: {}}}, logProgress: True, creationTime: 2026-12-04T21:27:13.921240459+00:00, validateRelationships: False, sudo: False} | 0.0027  | 2026-12-04T21:27:13.921240459+00:00 | 2026-12-04T21:27:13.982884668+00:00 | {graphProperties: {}, nodes: {User: {}}, relationships: {SIMILAR: {weight: Float (DefaultValue(NaN), PERSISTENT, Aggregation.NONE)}}} | {graphProperties: {}, nodes: {User: {}}, relationships: {SIMILAR: {direction: UNDIRECTED, properties: {weight: Float (DefaultValue(NaN), PERSISTENT, Aggregation.NONE)}}}} |
++----------------+----------+------------------+-------------+-------------+-----------+-------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------+-------------------------------------+-------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+рядків: 1
+час: 11 ms
+
+=== [24/35] ============================================================
+MATCH ()-[sim:SIMILAR]-() DELETE sim;
+
+зміни: relationships_deleted=50000
+час: 244 ms
+
+=== [25/35] ============================================================
+MATCH (u:User) WHERE u.community IS NOT NULL REMOVE u.community RETURN count(u) AS cleaned;
+
++---------+
+| cleaned |
++---------+
+| 6040    |
++---------+
+рядків: 1
+зміни: properties_set=6040
+час: 42 ms
+
+=== [26/35] ============================================================
+// ---------------------------------------------------------------------
+// 5.3. Найкоротший шлях між користувачами (Dijkstra)
+// ---------------------------------------------------------------------
+
+// Проєкція потрібна та сама, що і для Louvain — пересотворіть, якщо видалили
+// (той самий поріг = 5, що й у 5.2)
+MATCH (u1:User)-[r1:RATED]->(m:Movie)<-[r2:RATED]-(u2:User)
+WHERE r1.rating = 5 AND r2.rating = 5 AND id(u1) < id(u2)
+WITH u1, u2, count(m) AS weight
+WITH u1, u2, weight
+ORDER BY weight DESC
+LIMIT 50000
+MERGE (u1)-[sim:SIMILAR]-(u2)
+SET sim.weight = weight;
+
+зміни: properties_set=50000, relationships_created=50000
+час: 57847 ms
+
+=== [27/35] ============================================================
+CALL gds.graph.project(
+  'userGraph',
+  'User',
+  { SIMILAR: { orientation: 'UNDIRECTED', properties: 'weight' } }
+)
+YIELD graphName, nodeCount, relationshipCount;
+
++-----------+-----------+-------------------+
+| graphName | nodeCount | relationshipCount |
++-----------+-----------+-------------------+
+| userGraph | 6040      | 100000            |
++-----------+-----------+-------------------+
+рядків: 1
+час: 67 ms
+
+=== [28/35] ============================================================
+// Крок 3a. Компоненти зв'язності (WCC) серед користувачів, що мають ребра SIMILAR
+CALL gds.wcc.stream('userGraph')
+YIELD nodeId, componentId
+WITH componentId, count(*) AS size
+WHERE size > 1
+RETURN count(componentId) AS components, max(size) AS largestComponent, sum(size) AS usersInComponents;
+
++------------+------------------+-------------------+
+| components | largestComponent | usersInComponents |
++------------+------------------+-------------------+
+| 1          | 1470             | 1470              |
++------------+------------------+-------------------+
+рядків: 1
+час: 31 ms
+
+=== [29/35] ============================================================
+// Крок 3a (2). Хаби графа схожості: користувачі з найбільшою кількістю ребер SIMILAR
+MATCH (u:User)
+WITH u, COUNT { (u)-[:SIMILAR]-() } AS simDegree
+WHERE simDegree > 0
+RETURN u.userId AS userId, simDegree,
+       COUNT { (u)-[r:RATED]->() WHERE r.rating = 5 } AS fiveStars
+ORDER BY simDegree DESC
+LIMIT 5;
+
++--------+-----------+-----------+
+| userId | simDegree | fiveStars |
++--------+-----------+-----------+
+| 4277   | 1281      | 571       |
+| 1285   | 963       | 377       |
+| 3391   | 936       | 387       |
+| 5100   | 902       | 424       |
+| 4448   | 889       | 434       |
++--------+-----------+-----------+
+рядків: 5
+час: 27 ms
+
+=== [30/35] ============================================================
+// Крок 3b. Dijkstra для кількох пар користувачів. Без relationshipWeightProperty
+// кожне ребро коштує 1, тож totalCost = кількість кроків (рукостискань).
+// Вагу weight як вартість не беру: Dijkstra мінімізує суму, і тоді шлях ішов би
+// через найслабші зв'язки (найменше спільних фільмів) — це протилежне схожості.
+UNWIND [[4169, 1680], [889, 4448], [1941, 2063], [4277, 1150], [27, 2894], [2837, 5535]] AS pair
+MATCH (source:User {userId: pair[0]}), (target:User {userId: pair[1]})
+CALL gds.shortestPath.dijkstra.stream('userGraph', {sourceNode: source, targetNode: target})
+YIELD totalCost, nodeIds
+RETURN source.userId AS fromUser, target.userId AS toUser, toInteger(totalCost) AS hops,
+       size(nodeIds) - 2 AS intermediateUsers,
+       [nodeId IN nodeIds | gds.util.asNode(nodeId).userId] AS path;
+
++----------+--------+------+-------------------+-------------------------------------+
+| fromUser | toUser | hops | intermediateUsers | path                                |
++----------+--------+------+-------------------+-------------------------------------+
+| 4169     | 1680   | 1    | 0                 | [4169, 1680]                        |
+| 889      | 4448   | 1    | 0                 | [889, 4448]                         |
+| 1941     | 2063   | 2    | 1                 | [1941, 4277, 2063]                  |
+| 4277     | 1150   | 2    | 1                 | [4277, 1015, 1150]                  |
+| 27       | 2894   | 4    | 3                 | [27, 4169, 10, 3414, 2894]          |
+| 2837     | 5535   | 5    | 4                 | [2837, 1272, 549, 4277, 5376, 5535] |
++----------+--------+------+-------------------+-------------------------------------+
+рядків: 6
+час: 57 ms
+
+=== [31/35] ============================================================
+// Крок 3b (2). Візуалізація найдовшого шляху (screenshots/part5_dijkstra_path.png)
+// найдовший найкоротший шлях у графі схожості (2837 -> 5535, 5 кроків)
+MATCH (source:User {userId: 2837}), (target:User {userId: 5535})
+CALL gds.shortestPath.dijkstra.stream('userGraph', {sourceNode: source, targetNode: target})
+YIELD path
+RETURN path;
+
++--------------------------------------------------------------------------------------------------------------------------+
+| path                                                                                                                     |
++--------------------------------------------------------------------------------------------------------------------------+
+| (User 2837)-[:PATH_0]-(User 1272)-[:PATH_0]-(User 549)-[:PATH_0]-(User 4277)-[:PATH_0]-(User 5376)-[:PATH_0]-(User 5535) |
++--------------------------------------------------------------------------------------------------------------------------+
+рядків: 1
+час: 23 ms
+
+=== [32/35] ============================================================
+// Крок 3c. Середня довжина шляху: від кожного користувача з ребрами SIMILAR
+// рахую найкоротші шляхи до всіх досяжних (Delta-Stepping, вага = 1) і усереднюю.
+MATCH (s:User) WHERE COUNT { (s)-[:SIMILAR]-() } > 0
+CALL gds.allShortestPaths.delta.stream('userGraph', {sourceNode: s})
+YIELD targetNode, totalCost
+WITH s, targetNode, totalCost WHERE targetNode <> id(s)
+RETURN count(*) AS reachablePairs,
+       round(avg(totalCost), 3) AS avgPathLength,
+       percentileDisc(totalCost, 0.5) AS medianPathLength,
+       percentileDisc(totalCost, 0.9) AS p90PathLength,
+       max(totalCost) AS diameter;
+
++----------------+---------------+------------------+---------------+----------+
+| reachablePairs | avgPathLength | medianPathLength | p90PathLength | diameter |
++----------------+---------------+------------------+---------------+----------+
+| 2159430        | 2.059         | 2                | 3             | 5        |
++----------------+---------------+------------------+---------------+----------+
+рядків: 1
+час: 3913 ms
+
+=== [33/35] ============================================================
+// Крок 3d. Розподіл довжин шляхів
+MATCH (s:User) WHERE COUNT { (s)-[:SIMILAR]-() } > 0
+CALL gds.allShortestPaths.delta.stream('userGraph', {sourceNode: s})
+YIELD targetNode, totalCost
+WITH targetNode, totalCost WHERE totalCost > 0
+RETURN toInteger(totalCost) AS hops, count(*) AS pairs
+ORDER BY hops;
+
++------+---------+
+| hops | pairs   |
++------+---------+
+| 1    | 100000  |
+| 2    | 1833380 |
+| 3    | 224316  |
+| 4    | 1732    |
+| 5    | 2       |
++------+---------+
+рядків: 5
+час: 3307 ms
+
+=== [34/35] ============================================================
+CALL gds.graph.drop('userGraph');
+
++-----------+----------+------------------+-------------+-------------+-----------+-------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------+-------------------------------------+-------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| graphName | database | databaseLocation | memoryUsage | sizeInBytes | nodeCount | relationshipCount | configuration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | density | creationTime                        | modificationTime                    | schema                                                                                                                                | schemaWithOrientation                                                                                                                                                      |
++-----------+----------+------------------+-------------+-------------+-----------+-------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------+-------------------------------------+-------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| userGraph | neo4j    | local            |             | -1          | 6040      | 100000            | {relationshipProjection: {SIMILAR: {aggregation: DEFAULT, orientation: UNDIRECTED, indexInverse: False, properties: {weight: {aggregation: DEFAULT, property: weight, defaultValue: null}}, type: SIMILAR}}, readConcurrency: 4, relationshipProperties: {}, nodeProperties: {}, jobId: 9c1616ad-0417-4c94-80b2-d43cf9174d5b, nodeProjection: {User: {label: User, properties: {}}}, logProgress: True, creationTime: 2026-12-04T21:28:14.190590876+00:00, validateRelationships: False, sudo: False} | 0.0027  | 2026-12-04T21:28:14.190590876+00:00 | 2026-12-04T21:28:14.238666210+00:00 | {graphProperties: {}, nodes: {User: {}}, relationships: {SIMILAR: {weight: Float (DefaultValue(NaN), PERSISTENT, Aggregation.NONE)}}} | {graphProperties: {}, nodes: {User: {}}, relationships: {SIMILAR: {direction: UNDIRECTED, properties: {weight: Float (DefaultValue(NaN), PERSISTENT, Aggregation.NONE)}}}} |
++-----------+----------+------------------+-------------+-------------+-----------+-------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------+-------------------------------------+-------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+рядків: 1
+час: 6 ms
+
+=== [35/35] ============================================================
+// Прибираю тимчасові ребра SIMILAR, щоб граф повернувся до схеми частини 2
+MATCH ()-[sim:SIMILAR]-() DELETE sim;
+
+зміни: relationships_deleted=50000
+час: 222 ms

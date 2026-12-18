@@ -1,0 +1,16 @@
+Спроба виконати Крок 1 з 5.2 (SIMILAR) з порогом r.rating >= 4 як є в умові:
+
+MATCH (u1:User)-[r1:RATED]->(m:Movie)<-[r2:RATED]-(u2:User)
+WHERE r1.rating >= 4 AND r2.rating >= 4 AND id(u1) < id(u2)
+WITH u1, u2, count(m) AS weight
+WITH u1, u2, weight
+ORDER BY weight DESC
+LIMIT 50000
+MERGE (u1)-[sim:SIMILAR]-(u2)
+SET sim.weight = weight
+
+Відповідь сервера:
+The allocation of an extra 2.0 MiB would use more than the limit 1.4 GiB. Currently using 1.4 GiB. dbms.memory.transaction.total.max threshold reached
+
+Тривалість до помилки: ~106 с
+Створено ребер SIMILAR: 0

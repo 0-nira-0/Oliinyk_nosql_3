@@ -1,0 +1,244 @@
+=== [1/7] ============================================================
+// =====================================================================
+// Частина 6 (п. 3). Покращення схеми: окремий тип ребра LIKED для оцінок 4-5.
+// Порівнюю PROFILE запитів 3 і 5 до і після, потім прибираю LIKED.
+// (Покращення 1 — денормалізовані агрегати — виміряне в part4_supernodes.cypher, кроки 6c-6e.)
+// =====================================================================
+
+// Крок 1. Запит 3 у поточній схемі (RATED + фільтр за властивістю rating)
+PROFILE
+MATCH (a:User {userId: 1})-[ra:RATED]->(m:Movie)<-[rb:RATED]-(b:User {userId: 2})
+WHERE ra.rating >= 4 AND rb.rating >= 4
+RETURN count(m) AS commonHighMovies;
+
++------------------+
+| commonHighMovies |
++------------------+
+| 6                |
++------------------+
+рядків: 1
+PROFILE: total dbHits = 417
+  ProduceResults@neo4j  rows=1  dbHits=0
+    EagerAggregation@neo4j  rows=1  dbHits=0
+      Filter@neo4j  rows=6  dbHits=0
+        NodeHashJoin@neo4j  rows=6  dbHits=0
+          Filter@neo4j  rows=45  dbHits=98
+            Expand(All)@neo4j  rows=53  dbHits=55
+              NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+          Filter@neo4j  rows=73  dbHits=129
+            Expand(All)@neo4j  rows=129  dbHits=131
+              NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+час: 52 ms
+
+=== [2/7] ============================================================
+// Крок 2. Запит 5 у поточній схемі
+PROFILE
+WITH 1 AS targetId, 4 AS likeThreshold, 5 AS minShared, 30 AS k
+MATCH (target:User {userId: targetId})-[r1:RATED]->(m:Movie)<-[r2:RATED]-(other:User)
+WHERE r1.rating >= likeThreshold AND r2.rating >= likeThreshold
+WITH target, other, likeThreshold, minShared, k, count(m) AS shared
+WHERE shared >= minShared
+WITH target, other, likeThreshold, k, shared,
+     COUNT { (target)-[x:RATED]->() WHERE x.rating >= likeThreshold } AS targetLikes,
+     COUNT { (other)-[y:RATED]->() WHERE y.rating >= likeThreshold } AS otherLikes
+WITH target, other, likeThreshold, k, toFloat(shared) / (targetLikes + otherLikes - shared) AS jaccard
+ORDER BY jaccard DESC, other.userId
+WITH target, likeThreshold, k, collect({user: other, sim: jaccard})[0..k] AS neighbours
+UNWIND neighbours AS nb
+WITH target, likeThreshold, nb.user AS other, nb.sim AS sim
+MATCH (other)-[r:RATED]->(rec:Movie)
+WHERE r.rating >= likeThreshold AND NOT (target)-[:RATED]->(rec)
+WITH rec, sum(sim) AS score, count(other) AS supporters
+RETURN rec.title AS movie, round(score, 3) AS score, supporters
+ORDER BY score DESC, supporters DESC, movie
+LIMIT 10;
+
++-------------------------------------------------------+-------+------------+
+| movie                                                 | score | supporters |
++-------------------------------------------------------+-------+------------+
+| Little Mermaid, The (1989)                            | 3.191 | 18         |
+| Star Wars: Episode V - The Empire Strikes Back (1980) | 2.689 | 16         |
+| Lion King, The (1994)                                 | 2.657 | 16         |
+| Shawshank Redemption, The (1994)                      | 2.306 | 14         |
+| Babe (1995)                                           | 2.292 | 14         |
+| Star Wars: Episode VI - Return of the Jedi (1983)     | 2.199 | 13         |
+| Jungle Book, The (1967)                               | 1.996 | 11         |
+| Lady and the Tramp (1955)                             | 1.962 | 11         |
+| Silence of the Lambs, The (1991)                      | 1.87  | 11         |
+| Peter Pan (1953)                                      | 1.868 | 11         |
++-------------------------------------------------------+-------+------------+
+рядків: 10
+PROFILE: total dbHits = 2233180
+  ProduceResults@neo4j  rows=10  dbHits=0
+    Top@neo4j  rows=10  dbHits=0
+      Projection@neo4j  rows=573  dbHits=573
+        EagerAggregation@neo4j  rows=573  dbHits=0
+          AntiSemiApply@neo4j  rows=1324  dbHits=0
+            Filter@neo4j  rows=1819  dbHits=6748
+              Expand(All)@neo4j  rows=3374  dbHits=3428
+                Projection@neo4j  rows=30  dbHits=0
+                  Unwind@neo4j  rows=30  dbHits=0
+                    Projection@neo4j  rows=1  dbHits=0
+                      EagerAggregation@neo4j  rows=1  dbHits=0
+                        Sort@neo4j  rows=3178  dbHits=0
+                          Projection@neo4j  rows=3178  dbHits=3178
+                            Projection@neo4j  rows=3178  dbHits=0
+                              Apply@neo4j  rows=3178  dbHits=0
+                                Apply@neo4j  rows=3178  dbHits=0
+                                  Filter@neo4j  rows=3178  dbHits=0
+                                    EagerAggregation@neo4j  rows=5676  dbHits=0
+                                      Filter@neo4j  rows=40602  dbHits=107272
+                                        Expand(All)@neo4j  rows=53681  dbHits=53816
+                                          Filter@neo4j  rows=45  dbHits=106
+                                            Expand(All)@neo4j  rows=53  dbHits=55
+                                              Apply@neo4j  rows=1  dbHits=0
+                                                Projection@neo4j  rows=1  dbHits=0
+                                                NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+                                  EagerAggregation@neo4j  rows=3178  dbHits=0
+                                    Filter@neo4j  rows=468283  dbHits=808909
+                                      Expand(All)@neo4j  rows=808909  dbHits=815056
+                                        Argument@neo4j  rows=3178  dbHits=0
+                                EagerAggregation@neo4j  rows=3178  dbHits=0
+                                  Filter@neo4j  rows=143010  dbHits=168434
+                                    Expand(All)@neo4j  rows=168434  dbHits=174790
+                                      Argument@neo4j  rows=3178  dbHits=0
+            Expand(Into)@neo4j  rows=0  dbHits=90813
+              Argument@neo4j  rows=1819  dbHits=0
+час: 285 ms
+
+=== [3/7] ============================================================
+// Крок 3. Додаю ребро LIKED поруч із RATED для кожної оцінки 4-5 (батчами)
+CALL apoc.periodic.iterate(
+  "MATCH (u:User)-[r:RATED]->(m:Movie) WHERE r.rating >= 4 RETURN u, m",
+  "MERGE (u)-[:LIKED]->(m)",
+  {batchSize: 10000, parallel: false}
+)
+YIELD batches, total, failedOperations
+RETURN batches, total, failedOperations;
+
++---------+--------+------------------+
+| batches | total  | failedOperations |
++---------+--------+------------------+
+| 58      | 575281 | 0                |
++---------+--------+------------------+
+рядків: 1
+час: 5867 ms
+
+=== [4/7] ============================================================
+// Крок 4. Запит 3 через LIKED: фільтр став частиною обходу, властивості не читаються
+PROFILE
+MATCH (a:User {userId: 1})-[:LIKED]->(m:Movie)<-[:LIKED]-(b:User {userId: 2})
+RETURN count(m) AS commonHighMovies;
+
++------------------+
+| commonHighMovies |
++------------------+
+| 6                |
++------------------+
+рядків: 1
+PROFILE: total dbHits = 173
+  ProduceResults@neo4j  rows=1  dbHits=0
+    EagerAggregation@neo4j  rows=1  dbHits=0
+      Filter@neo4j  rows=6  dbHits=0
+        NodeHashJoin@neo4j  rows=6  dbHits=0
+          Filter@neo4j  rows=45  dbHits=45
+            Expand(All)@neo4j  rows=45  dbHits=48
+              NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+          Expand(All)@neo4j  rows=73  dbHits=76
+            NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+час: 17 ms
+
+=== [5/7] ============================================================
+// Крок 5. Запит 5 через LIKED: результат має збігтися з кроком 2
+PROFILE
+WITH 1 AS targetId, 5 AS minShared, 30 AS k
+MATCH (target:User {userId: targetId})-[:LIKED]->(m:Movie)<-[:LIKED]-(other:User)
+WITH target, other, minShared, k, count(m) AS shared
+WHERE shared >= minShared
+WITH target, other, k, shared,
+     COUNT { (target)-[:LIKED]->() } AS targetLikes,
+     COUNT { (other)-[:LIKED]->() } AS otherLikes
+WITH target, other, k, toFloat(shared) / (targetLikes + otherLikes - shared) AS jaccard
+ORDER BY jaccard DESC, other.userId
+WITH target, k, collect({user: other, sim: jaccard})[0..k] AS neighbours
+UNWIND neighbours AS nb
+WITH target, nb.user AS other, nb.sim AS sim
+MATCH (other)-[:LIKED]->(rec:Movie)
+WHERE NOT (target)-[:RATED]->(rec)
+WITH rec, sum(sim) AS score, count(other) AS supporters
+RETURN rec.title AS movie, round(score, 3) AS score, supporters
+ORDER BY score DESC, supporters DESC, movie
+LIMIT 10;
+
++-------------------------------------------------------+-------+------------+
+| movie                                                 | score | supporters |
++-------------------------------------------------------+-------+------------+
+| Little Mermaid, The (1989)                            | 3.191 | 18         |
+| Star Wars: Episode V - The Empire Strikes Back (1980) | 2.689 | 16         |
+| Lion King, The (1994)                                 | 2.657 | 16         |
+| Shawshank Redemption, The (1994)                      | 2.306 | 14         |
+| Babe (1995)                                           | 2.292 | 14         |
+| Star Wars: Episode VI - Return of the Jedi (1983)     | 2.199 | 13         |
+| Jungle Book, The (1967)                               | 1.996 | 11         |
+| Lady and the Tramp (1955)                             | 1.962 | 11         |
+| Silence of the Lambs, The (1991)                      | 1.87  | 11         |
+| Peter Pan (1953)                                      | 1.868 | 11         |
++-------------------------------------------------------+-------+------------+
+рядків: 10
+PROFILE: total dbHits = 187043
+  ProduceResults@neo4j  rows=10  dbHits=0
+    Top@neo4j  rows=10  dbHits=0
+      Projection@neo4j  rows=573  dbHits=573
+        EagerAggregation@neo4j  rows=573  dbHits=0
+          Filter@neo4j  rows=1324  dbHits=1324
+            AntiSemiApply@neo4j  rows=1324  dbHits=0
+              Expand(All)@neo4j  rows=1819  dbHits=1909
+                Projection@neo4j  rows=30  dbHits=0
+                  Unwind@neo4j  rows=30  dbHits=0
+                    Projection@neo4j  rows=1  dbHits=0
+                      EagerAggregation@neo4j  rows=1  dbHits=0
+                        Sort@neo4j  rows=3178  dbHits=0
+                          Projection@neo4j  rows=3178  dbHits=3178
+                            Projection@neo4j  rows=3178  dbHits=0
+                              Projection@neo4j  rows=3178  dbHits=6356
+                                Filter@neo4j  rows=3178  dbHits=0
+                                  EagerAggregation@neo4j  rows=5676  dbHits=0
+                                    Filter@neo4j  rows=40602  dbHits=40602
+                                      Expand(All)@neo4j  rows=40647  dbHits=40827
+                                        Filter@neo4j  rows=45  dbHits=45
+                                          Expand(All)@neo4j  rows=45  dbHits=48
+                                            Apply@neo4j  rows=1  dbHits=0
+                                              Projection@neo4j  rows=1  dbHits=0
+                                              NodeUniqueIndexSeek@neo4j  rows=1  dbHits=2
+              Expand(Into)@neo4j  rows=0  dbHits=92179
+                Argument@neo4j  rows=1819  dbHits=0
+час: 74 ms
+
+=== [6/7] ============================================================
+// Крок 6. Прибираю LIKED, щоб граф знову відповідав схемі частини 1
+CALL apoc.periodic.iterate(
+  "MATCH ()-[l:LIKED]->() RETURN l",
+  "DELETE l",
+  {batchSize: 10000, parallel: false}
+)
+YIELD batches, total
+RETURN batches, total;
+
++---------+--------+
+| batches | total  |
++---------+--------+
+| 58      | 575281 |
++---------+--------+
+рядків: 1
+час: 2644 ms
+
+=== [7/7] ============================================================
+MATCH ()-[l:LIKED]->() RETURN count(l) AS likedLeft;
+
++-----------+
+| likedLeft |
++-----------+
+| 0         |
++-----------+
+рядків: 1
+час: 6 ms
